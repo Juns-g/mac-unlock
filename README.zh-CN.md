@@ -129,8 +129,7 @@ REQUIRE_VIRTUAL_DISPLAY_CMD=''   # 可选；关电视前须退出 0
 - 解锁前预先分配所有输入事件，定向投递到已核验的 PID，并在每对事件前复核同一字段与会话。焦点改变或部分输入立即终止且无重试。并发尝试不可交错。
 - 成功必须以独立观察到会话转为已解锁为准；仅投递事件不构成确认。macOS 辅助功能与事件投递仍受系统竞态限制；本工具并非特权登录插件。
 - 不更改系统安全设置、登录密码、FileVault 配置或全局权限。
-- 显示器就绪检测、`--wake-display`、`--wait-desktop` 与钩子仅通过构建、合成与只读验证，尚未在真实睡眠显示器上实测。
-- 工具前身曾在 macOS 27.2 完成过一次普通锁屏解锁；此公开标识版仅通过构建、合成与只读验证，未以新身份重新实测录密解锁。兼容性取决于系统能否暴露可核验目标及用户本机授权。
+- 已在 macOS 27.3 实测一次（Mac mini、HDMI-CEC 电视加虚拟显示器、Developer ID 签名）：锁屏后 `lockUIVisible:true`、`ready`；息屏时 `display_asleep`；`unlock --authorize --clear-first --wake-display --wait-desktop` 得到 `unlocked_confirmed`、`wakePerformed:true`、`desktopReady:true`；示例 post-unlock 钩子返回 `tv_off`。一次成功不代表其他系统版本、显示器组合或签名身份同样可用。兼容性取决于系统能否暴露可核验目标及用户本机授权。
 
 ## 许可证与致谢
 

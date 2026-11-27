@@ -129,8 +129,7 @@ REQUIRE_VIRTUAL_DISPLAY_CMD=''   # optional; must exit 0 before turning the TV o
 - For unlocking, all input events are pre-allocated, directed to the verified PID, and guarded against the same field and session before each pair. Focus loss or partial input halts execution without retrying. Concurrent runs cannot interleave.
 - Success requires independently confirming the session transitioned to unlocked; event posting alone is not confirmation. macOS event delivery is subject to system timing; this is not a privileged login plugin.
 - Modifies no security settings, user passwords, FileVault states, or global permissions.
-- Display readiness, `--wake-display`, `--wait-desktop` and hooks have passed build, synthetic, and read-only checks only; they have not yet been verified against a real sleeping display.
-- Predecessor code verified an ordinary lock screen on macOS 27.2; this public branding build has passed only build, synthetic, and read-only checks without retesting credential entry under the new identity. Compatibility requires a verifiable target from the OS and local authorization.
+- Verified once on macOS 27.3 (Mac mini, HDMI-CEC TV plus a virtual display, Developer ID signing): locked → `lockUIVisible:true`, `ready`; display slept → `display_asleep`; `unlock --authorize --clear-first --wake-display --wait-desktop` → `unlocked_confirmed`, `wakePerformed:true`, `desktopReady:true`; the example post-unlock hook returned `tv_off`. One success is not a guarantee for other macOS versions, display setups, or signing identities. Compatibility requires a verifiable target from the OS and local authorization.
 
 ## License and acknowledgment
 
