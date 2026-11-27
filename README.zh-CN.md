@@ -98,7 +98,7 @@ mac-unlock unlock --authorize --clear-first --wake-display --wait-desktop
 
 ### 示例：通过 Home Assistant 控制 HDMI-CEC 电视
 
-[`examples/hooks/ha-tv-guard`](examples/hooks/ha-tv-guard) 用一个脚本处理两个阶段（POSIX sh、`/usr/bin/curl`、`/usr/bin/plutil`）。唤醒 Mac 可能让 CEC 电视切到 Mac 输入。该钩子绝不从其他设备或应用抢占电视，且只在不会打扰你时才关电视。
+[`examples/hooks/ha-tv-guard`](examples/hooks/ha-tv-guard) 用一个脚本处理两个阶段（POSIX sh、`/usr/bin/curl`、`/usr/bin/plutil`）。唤醒 Mac 可能让 CEC 电视切到 Mac 输入。该钩子会把电视放回原先的输入或应用，且只在不会打扰你时才关电视。
 
 ```sh
 mkdir -p ~/.config/mac-unlock/hooks
@@ -116,10 +116,11 @@ HA_MAC_SOURCE=Mac
 HA_TOKEN_CMD='op read op://Private/HomeAssistant/token'   # stdout 为长期令牌
 IDLE_BEFORE_OFF=120
 REQUIRE_VIRTUAL_DISPLAY_CMD=''   # 可选；关电视前须退出 0
+OTHER_INPUT=restore              # 或 veto：电视在其他输入/应用时拒绝唤醒
 ```
 
-- pre-wake：电视 `off`/`standby` → 允许（`tv_before=off`）；`on` 且信号源为 `HA_MAC_SOURCE` → 允许（`tv_before=mac`）；`on` 且为其他信号源/应用 → 否决 `tv_busy_other_input:<source>`；`unavailable` 或查询失败 → 否决 `tv_state_unknown`。同时把 HID 空闲秒数记为 `idle_before`。
-- post-unlock：等待 2 秒后重新查询；仅当电视为 `on` 且信号源为 Mac，并且 `tv_before=off` 或空闲 ≥ `IDLE_BEFORE_OFF`，且可选命令成功时，才调用 `media_player/turn_off`。无 pre-wake 状态时只按空闲规则（此刻测量）。输出 `tv_off` 或 `tv_kept:<原因>`。
+- pre-wake：电视 `off`/`standby` → 允许（`tv_before=off`）；`on` 且信号源为 `HA_MAC_SOURCE` → 允许（`tv_before=mac`）；`on` 且为其他信号源/应用 → 允许并记下原输入（`tv_before=other`，另存 `prev_source`/`prev_app`），设 `OTHER_INPUT=veto` 时改为否决 `tv_busy_other_input:<source>`；`unavailable` 或查询失败 → 否决 `tv_state_unknown`。同时把 HID 空闲秒数记为 `idle_before`。
+- post-unlock：等待 2 秒后重新查询。电视原本在其他输入或应用时绝不关电视；若被 CEC 切到 Mac，则重新打开原输入/应用（`system.launcher/launch`，失败回退 `select_source`），核验后最多再试一次，输出 `tv_restored:<输入>`（或 `tv_kept:restore_unverified:<当前>`）。其余情况仅当电视为 `on` 且信号源为 Mac，并且 `tv_before=off` 或空闲 ≥ `IDLE_BEFORE_OFF`，且可选命令成功时，才调用 `media_player/turn_off`。无 pre-wake 状态时只按空闲规则（此刻测量）。输出 `tv_off` 或 `tv_kept:<原因>`。
 - 令牌通过 `0600` 头文件（`-H @file`）传给 curl，绝不出现在参数、环境变量或输出中。
 
 ## 安全与限制
@@ -129,7 +130,7 @@ REQUIRE_VIRTUAL_DISPLAY_CMD=''   # 可选；关电视前须退出 0
 - 解锁前预先分配所有输入事件，定向投递到已核验的 PID，并在每对事件前复核同一字段与会话。焦点改变或部分输入立即终止且无重试。并发尝试不可交错。
 - 成功必须以独立观察到会话转为已解锁为准；仅投递事件不构成确认。macOS 辅助功能与事件投递仍受系统竞态限制；本工具并非特权登录插件。
 - 不更改系统安全设置、登录密码、FileVault 配置或全局权限。
-- 已在 macOS 27.3 实测一次（Mac mini、HDMI-CEC 电视加虚拟显示器、Developer ID 签名）：锁屏后 `lockUIVisible:true`、`ready`；息屏时 `display_asleep`；`unlock --authorize --clear-first --wake-display --wait-desktop` 得到 `unlocked_confirmed`、`wakePerformed:true`、`desktopReady:true`；示例 post-unlock 钩子返回 `tv_off`。一次成功不代表其他系统版本、显示器组合或签名身份同样可用。兼容性取决于系统能否暴露可核验目标及用户本机授权。
+- 已在 macOS 27.3 实测一次（Mac mini、HDMI-CEC 电视加虚拟显示器、Developer ID 签名）：锁屏后 `lockUIVisible:true`、`ready`；息屏时 `display_asleep`；`unlock --authorize --clear-first --wake-display --wait-desktop` 得到 `unlocked_confirmed`、`wakePerformed:true`、`desktopReady:true`；示例 post-unlock 钩子返回 `tv_off`；电视停在其他输入时，CEC 把它切到了 Mac，钩子返回 `tv_restored:HDMI 4`，10 秒后电视仍在该输入。一次成功不代表其他系统版本、显示器组合或签名身份同样可用。兼容性取决于系统能否暴露可核验目标及用户本机授权。
 
 ## 许可证与致谢
 

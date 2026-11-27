@@ -98,7 +98,7 @@ Output format: the **first line is always the App receipt, unchanged**. Hook sta
 
 ### Example: HDMI-CEC TV via Home Assistant
 
-[`examples/hooks/ha-tv-guard`](examples/hooks/ha-tv-guard) is a single script for both phases (POSIX sh, `/usr/bin/curl`, `/usr/bin/plutil`). Waking the Mac can make a CEC TV switch to the Mac's input. The guard never takes the TV from another device or app, and only turns it off when that cannot interrupt you.
+[`examples/hooks/ha-tv-guard`](examples/hooks/ha-tv-guard) is a single script for both phases (POSIX sh, `/usr/bin/curl`, `/usr/bin/plutil`). Waking the Mac can make a CEC TV switch to the Mac's input. The guard puts the TV back on whatever input or app it was showing, and only turns it off when that cannot interrupt you.
 
 ```sh
 mkdir -p ~/.config/mac-unlock/hooks
@@ -116,10 +116,11 @@ HA_MAC_SOURCE=Mac
 HA_TOKEN_CMD='op read op://Private/HomeAssistant/token'   # stdout = long-lived token
 IDLE_BEFORE_OFF=120
 REQUIRE_VIRTUAL_DISPLAY_CMD=''   # optional; must exit 0 before turning the TV off
+OTHER_INPUT=restore              # or veto: refuse to wake while the TV shows another input/app
 ```
 
-- pre-wake: TV `off`/`standby` → allow (`tv_before=off`); `on` with source `HA_MAC_SOURCE` → allow (`tv_before=mac`); `on` with any other source/app → veto `tv_busy_other_input:<source>`; `unavailable` or a failed query → veto `tv_state_unknown`. Saves HID idle seconds as `idle_before`.
-- post-unlock: waits 2 s, re-queries, and calls `media_player/turn_off` only if the TV is `on` with the Mac source and either `tv_before=off`, or idle ≥ `IDLE_BEFORE_OFF`, and the optional command succeeds. Without pre-wake state, only the idle rule applies (idle measured now). Prints `tv_off` or `tv_kept:<reason>`.
+- pre-wake: TV `off`/`standby` → allow (`tv_before=off`); `on` with source `HA_MAC_SOURCE` → allow (`tv_before=mac`); `on` with another input or app → allow and remember it (`tv_before=other`, plus `prev_source`/`prev_app`), or veto `tv_busy_other_input:<source>` when `OTHER_INPUT=veto`; `unavailable` or a failed query → veto `tv_state_unknown`. Saves HID idle seconds as `idle_before`.
+- post-unlock: waits 2 s and re-queries. If the TV was on another input or app, it never turns the TV off; if CEC pulled it to the Mac, it relaunches the previous input/app (`system.launcher/launch`, falling back to `select_source`), checks, retries once, and prints `tv_restored:<input>` (or `tv_kept:restore_unverified:<now>`). Otherwise it calls `media_player/turn_off` only if the TV is `on` with the Mac source and either `tv_before=off`, or idle ≥ `IDLE_BEFORE_OFF`, and the optional command succeeds. Without pre-wake state, only the idle rule applies (idle measured now). Prints `tv_off` or `tv_kept:<reason>`.
 - The token goes to curl through a `0600` header file (`-H @file`), never argv, env, or output.
 
 ## Safety and limits
@@ -129,7 +130,7 @@ REQUIRE_VIRTUAL_DISPLAY_CMD=''   # optional; must exit 0 before turning the TV o
 - For unlocking, all input events are pre-allocated, directed to the verified PID, and guarded against the same field and session before each pair. Focus loss or partial input halts execution without retrying. Concurrent runs cannot interleave.
 - Success requires independently confirming the session transitioned to unlocked; event posting alone is not confirmation. macOS event delivery is subject to system timing; this is not a privileged login plugin.
 - Modifies no security settings, user passwords, FileVault states, or global permissions.
-- Verified once on macOS 27.3 (Mac mini, HDMI-CEC TV plus a virtual display, Developer ID signing): locked → `lockUIVisible:true`, `ready`; display slept → `display_asleep`; `unlock --authorize --clear-first --wake-display --wait-desktop` → `unlocked_confirmed`, `wakePerformed:true`, `desktopReady:true`; the example post-unlock hook returned `tv_off`. One success is not a guarantee for other macOS versions, display setups, or signing identities. Compatibility requires a verifiable target from the OS and local authorization.
+- Verified once on macOS 27.3 (Mac mini, HDMI-CEC TV plus a virtual display, Developer ID signing): locked → `lockUIVisible:true`, `ready`; display slept → `display_asleep`; `unlock --authorize --clear-first --wake-display --wait-desktop` → `unlocked_confirmed`, `wakePerformed:true`, `desktopReady:true`; the example post-unlock hook returned `tv_off`; with the TV on another input, CEC pulled it to the Mac and the hook returned `tv_restored:HDMI 4`, with the TV still on that input 10 s later. One success is not a guarantee for other macOS versions, display setups, or signing identities. Compatibility requires a verifiable target from the OS and local authorization.
 
 ## License and acknowledgment
 
