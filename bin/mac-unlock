@@ -4,52 +4,137 @@ set -eu
 help() {
     cat <<'HELP'
 mac-unlock [--app /path/MacUnlock.app] status
-mac-unlock [--app /path/MacUnlock.app] preflight [--clear-first]
-mac-unlock [--app /path/MacUnlock.app] unlock --dry-run [--clear-first]
-mac-unlock unlock --authorize [--clear-first]
+mac-unlock [--app /path/MacUnlock.app] preflight [--clear-first] [--wake-display] [--no-hooks]
+mac-unlock [--app /path/MacUnlock.app] unlock --dry-run [--clear-first] [--wake-display] [--no-hooks]
+mac-unlock unlock --authorize [--clear-first] [--wake-display] [--wait-desktop] [--no-hooks]
 mac-unlock relock --authorize
 mac-unlock setup --local-user  (human only, masked local UI)
+Flags after the command may be in any order; unknown or duplicate flags are rejected.
+Hooks: ${MAC_UNLOCK_HOOK_DIR:-~/.config/mac-unlock/hooks}/{pre-wake,post-unlock} (owner-only, see README).
 No arguments: help only. Default App: ~/Applications/MacUnlock.app
 Exit: 0 confirmed/no-op, 2 blocked, 3 attempted but unconfirmed, 64 usage.
 HELP
 }
+usage() { help >&2; exit 64; }
 app="$HOME/Applications/MacUnlock.app"
+bundle_id=${MAC_UNLOCK_BUNDLE_ID:-com.example.MacUnlock}
 override=false
 if [ "${1:-}" = '--app' ]; then
-    [ "$#" -ge 2 ] || { help >&2; exit 64; }
+    [ "$#" -ge 2 ] || usage
     app=$2; override=true; shift 2
 fi
 [ "$#" -gt 0 ] || { help; exit 0; }
-# Compare the full grammar before launching; never forward arbitrary arguments.
-case "$*" in
-    '--help'|'help') help; exit 0 ;;
-    'status'|'preflight'|'preflight --clear-first'|'unlock --dry-run'|'unlock --dry-run --clear-first') ;;
-    'unlock --authorize'|'unlock --authorize --clear-first'|'relock --authorize'|'setup --local-user')
-        [ "$override" = false ] || { echo 'App override is read-only.' >&2; exit 64; } ;;
-    *) help >&2; exit 64 ;;
-esac
-# Individual argument boundaries must also match the grammar (no embedded spaces).
-for arg in "$@"; do
-    case "$arg" in status|preflight|unlock|relock|setup|--dry-run|--authorize|--clear-first|--local-user) ;;
-        *) help >&2; exit 64 ;;
+case "$*" in '--help'|'help') help; exit 0 ;; esac
+# Strict whitelist: command first, then its flag set in any order, no duplicates.
+cmd=$1; shift
+seen=' '; forward=$cmd; hooks=true; wake=false
+for flag in "$@"; do
+    case "$seen" in *" $flag "*) usage ;; esac
+    seen="$seen$flag "
+    case "$cmd:$flag" in
+        preflight:--clear-first|preflight:--wake-display) ;;
+        unlock:--dry-run|unlock:--authorize|unlock:--clear-first|unlock:--wake-display|unlock:--wait-desktop) ;;
+        relock:--authorize|setup:--local-user) ;;
+        preflight:--no-hooks|unlock:--no-hooks) hooks=false; continue ;;
+        *) usage ;;
     esac
+    if [ "$flag" = --wake-display ]; then wake=true; fi
+    forward="$forward $flag"
 done
+has() { case "$seen" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+timeout_s=20
+case "$cmd" in
+    status|preflight) ;;
+    unlock)
+        if has --dry-run; then
+            ! has --authorize && ! has --wait-desktop || usage
+        else
+            has --authorize || usage
+            [ "$override" = false ] || { echo 'App override is read-only.' >&2; exit 64; }
+            # wake 6 s + confirmation 8 s + desktop 5 s + launch/AX margin.
+            if [ "$wake" = true ]; then timeout_s=45; else timeout_s=30; fi
+        fi ;;
+    relock) has --authorize || usage; [ "$override" = false ] || { echo 'App override is read-only.' >&2; exit 64; } ;;
+    setup) has --local-user || usage; [ "$override" = false ] || { echo 'App override is read-only.' >&2; exit 64; }
+        timeout_s=1800 ;;
+    *) usage ;;
+esac
 [ "$(basename -- "$app")" = MacUnlock.app ] &&
-[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null)" = com.example.MacUnlock ] || {
-    echo 'Expected MacUnlock.app (com.example.MacUnlock); build and install first.' >&2; exit 2;
+[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null)" = "$bundle_id" ] || {
+    echo "Expected MacUnlock.app ($bundle_id); build and install first." >&2; exit 2;
 }
 /usr/bin/codesign --verify --deep --strict "$app" 2>/dev/null || exit 2
 umask 077
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/mac-unlock-cli.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
-/usr/bin/open -g -j -n --stdout "$tmp/receipt.json" --stderr "$tmp/stderr" "$app" --args "$@" || exit 2
-n=0
-while [ "$n" -lt 100 ]; do
-    if code=$(/usr/bin/plutil -extract code raw -o - "$tmp/receipt.json" 2>/dev/null); then
-        case "$code" in 0|2|3|64) cat "$tmp/receipt.json"; exit "$code" ;; esac
+mkdir -m 700 "$tmp/hook-state"
+hook_dir=${MAC_UNLOCK_HOOK_DIR:-"$HOME/.config/mac-unlock/hooks"}
+# JSON-safe single line: drop control characters, quotes and backslashes; cap length.
+clean() { tr '\n\t' '  ' | tr -d '\000-\037"\\' | sed 's/ *$//' | cut -c "1-$1"; }
+# run_hook PHASE SECONDS RESULT -> sets hook_status (absent|ok|failed|timeout|hook_rejected_permissions) and hook_output.
+run_hook() {
+    hook_status=absent; hook_output=''
+    h="$hook_dir/$1"
+    [ -e "$h" ] || [ -L "$h" ] || return 0
+    if [ -L "$h" ] || [ ! -f "$h" ] || [ "$(/usr/bin/stat -f %u "$h")" != "$(id -u)" ]; then
+        hook_status=hook_rejected_permissions; return 0
     fi
-    n=$((n + 1)); sleep 0.2
+    case "$(/usr/bin/stat -f %Lp "$h")" in 700|500|100) ;; *) hook_status=hook_rejected_permissions; return 0 ;; esac
+    MAC_UNLOCK_PHASE=$1 MAC_UNLOCK_STATE_DIR="$tmp/hook-state" MAC_UNLOCK_RESULT=$3 \
+        "$h" </dev/null >"$tmp/hook.out" 2>/dev/null &
+    pid=$!
+    ticks=$(($2 * 10))
+    while kill -0 "$pid" 2>/dev/null && [ "$ticks" -gt 0 ]; do sleep 0.1; ticks=$((ticks - 1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+        /usr/bin/pkill -TERM -P "$pid" 2>/dev/null || true
+        kill -TERM "$pid" 2>/dev/null || true
+        sleep 0.5; kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        hook_status=timeout
+    elif wait "$pid"; then hook_status=ok
+    else hook_status=failed
+    fi
+    hook_output=$(tail -n 1 "$tmp/hook.out" 2>/dev/null | clean 200)
+}
+pre_line=''
+if [ "$wake" = true ] && [ "$hooks" = true ]; then
+    run_hook pre-wake 10 pending
+    case "$hook_status" in
+        failed) printf '{"code":2,"result":"pre_wake_hook_vetoed","hookOutput":"%s"}\n' "$hook_output"; exit 2 ;;
+        timeout) printf '{"code":2,"result":"pre_wake_hook_timeout","hookOutput":"%s"}\n' "$hook_output"; exit 2 ;;
+        # A present but untrusted guard must not be bypassed: fail closed.
+        hook_rejected_permissions) printf '%s\n' '{"code":2,"result":"pre_wake_hook_rejected_permissions"}'; exit 2 ;;
+    esac
+fi
+# $forward holds only whitelisted words, so word splitting is the intended boundary.
+# shellcheck disable=SC2086
+/usr/bin/open -g -j -n --stdout "$tmp/receipt.json" --stderr "$tmp/stderr" "$app" --args $forward || exit 2
+n=0; code=''
+while [ "$n" -lt $((timeout_s * 5)) ]; do
+    if code=$(/usr/bin/plutil -extract code raw -o - "$tmp/receipt.json" 2>/dev/null); then
+        case "$code" in 0|2|3|64) break ;; esac
+    fi
+    code=''; n=$((n + 1)); sleep 0.2
 done
-# A timeout is not a retry invitation; the App may still be completing its attempt.
-printf '%s\n' '{"code":3,"result":"receipt_timeout_no_retry"}'
-exit 3
+if [ -z "$code" ]; then
+    # A timeout is not a retry invitation; the App may still be completing its attempt.
+    printf '{"code":3,"result":"receipt_timeout_no_retry","timeoutSeconds":%s,"stderrTail":"%s"}\n' \
+        "$timeout_s" "$(tail -c 600 "$tmp/stderr" 2>/dev/null | clean 600)"
+    exit 3
+fi
+cat "$tmp/receipt.json"
+[ -z "$pre_line" ] || printf '%s\n' "$pre_line"
+# post-unlock never changes the exit code; its status goes on a separate JSON line.
+result=$(/usr/bin/plutil -extract result raw -o - "$tmp/receipt.json" 2>/dev/null || true)
+if [ "$cmd" = unlock ] && has --authorize; then
+    if [ "$hooks" = true ] && [ "$result" = unlocked_confirmed ]; then
+        run_hook post-unlock 15 "$result"
+    elif [ -e "$hook_dir/post-unlock" ] || [ -L "$hook_dir/post-unlock" ]; then
+        hook_status=skipped; hook_output=''
+    else
+        hook_status=absent
+    fi
+    [ "$hook_status" = absent ] ||
+        printf '{"hook":"post-unlock","status":"%s","output":"%s"}\n' "$hook_status" "$hook_output"
+fi
+exit "$code"

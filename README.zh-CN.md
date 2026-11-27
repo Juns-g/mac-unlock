@@ -4,7 +4,7 @@
 
 按需运行的原生 Mac 普通锁屏解锁工具，为本地自动化提供 JSON 回执。
 
-仅在已登录且通过核验的本人控制台会话内运行。不含蓝牙、网络监听、常驻守护进程、定时任务或内置唤醒能力；不支持唤醒已进入系统睡眠的电脑、FileVault、首次登录或已注销会话。显示器准备是单独的、需明确授权的步骤，见下文。
+仅在已登录且通过核验的本人控制台会话内运行。不含蓝牙、网络监听、常驻守护进程或定时任务；不支持唤醒已进入系统睡眠的电脑、FileVault、首次登录或已注销会话。显示器唤醒须逐次显式开启（`--wake-display`）。
 
 ## 构建与安装
 
@@ -20,6 +20,9 @@ sh install.sh
 
 程序安装至 `~/Applications/MacUnlock.app`，CLI 安装至 `~/.local/bin/mac-unlock`。请自行将该目录加入 PATH，或使用完整路径调用。若已存在同名 App 或命令，安装脚本会拒绝覆盖。构建与测试脚本支持可选的输出目录参数。
 
+- `sh install.sh --upgrade [App]`：把已安装 App 移到 `~/Applications/.MacUnlock.app.bak-<时间戳>` 后替换 App 与 CLI；仅当新 App 的 designated requirement 与已安装版本完全一致时才执行（临时签名永远不一致，请使用稳定签名）。
+- `sh install.sh --cli-only`：只更新 `~/.local/bin/mac-unlock`。
+
 CLI 通过 LaunchServices 启动 App。若由 Agent 宿主直接调用原生二进制，系统权限可能归属于宿主而非 App。`--app /path/MacUnlock.app` 仅供**只读**构建验证。
 
 ## 本机首次设置
@@ -29,7 +32,17 @@ CLI 通过 LaunchServices 启动 App。若由 Agent 宿主直接调用原生二�
 
 密码仅存入本工具专属、非同步的通用 Keychain 条目，访问严格限定于已安装的可执行文件。绝不接受密码参数、环境变量、管道、剪贴板或明文文件。Agent 严禁执行 setup 或无参数启动 App。
 
-构建采用临时签名与标识 `com.example.MacUnlock`。重新构建会改变代码签名：须在系统设置中重新授权 App；若 Keychain 拒绝访问，须由本人重新录入。不继承其他安装的权限或凭据。请保持安装路径固定。
+构建默认采用临时签名与标识 `com.example.MacUnlock`。临时签名重新构建会改变代码签名：须在系统设置中重新授权 App；若 Keychain 拒绝访问，须由本人重新录入。请保持安装路径固定。
+
+稳定签名可在重新构建后保留 TCC 与 Keychain ACL：
+
+```sh
+MAC_UNLOCK_SIGN_IDENTITY='Developer ID Application: Your Name (TEAMID)' \
+MAC_UNLOCK_BUNDLE_ID=com.example.MacUnlock sh build.sh   # bundle id 可选
+sh install.sh --upgrade
+```
+
+Keychain service 为 `<bundle id>.password`。若修改 `MAC_UNLOCK_BUNDLE_ID`，运行 `install.sh` 与 `mac-unlock` 时须导出相同值，并重新 setup。签名使用 `--timestamp=none`（不联网）。
 
 ## 使用
 
@@ -47,26 +60,67 @@ mac-unlock unlock --authorize --clear-first
 
 退出码：`0` 结果已确认或无需操作；`2` 阻断；`3` 已尝试输入或完成状态未知；`64` 参数无效。失败或回执超时不得触发自动重试。
 
-### 解锁前先准备闲置显示器
+命令之后的参数顺序任意；未知或重复参数一律拒绝（退出码 64）。
 
-即使锁屏密码界面已隐藏，系统仍可能允许读取已聚焦、已启用的安全密码框。因此，预检 `ready` 是必要条件，却不能证明可见界面已准备好接收输入。不要用提交密码来唤醒显示器。
+### 显示器就绪与唤醒
 
-对于普通锁屏会话，用户明确授权解锁**及**显示器准备后，可用 macOS 系统命令 `caffeinate` 短时声明用户活动，不改变永久电源设置：
+显示器睡眠时，安全密码框仍可能被辅助功能读到已聚焦、已启用，但锁屏密码视图已隐藏，输入会失败（`View is hidden`）。因此每份回执都包含 `displayAsleep`（任一在线显示器睡眠或无在线显示器）和 `lockUIVisible`（已核验 `loginwindow` 有屏上窗口）。unlock、preflight 与 dry-run 会以 `display_asleep` 或 `lock_ui_not_visible` 阻断，而非返回 `ready`。
 
 ```sh
-caffeinate -u mac-unlock preflight --clear-first
-# 核对 JSON：会话已验证、仍锁定、权限及目标通过、结果为 ready。
-# 另行确认正确的锁屏密码控件确实可见。
-# 仅在明确授权解锁及清空该已核验字段后执行：
-caffeinate -u mac-unlock unlock --authorize --clear-first
-mac-unlock status
+mac-unlock preflight --clear-first --wake-display
+mac-unlock unlock --authorize --clear-first --wake-display --wait-desktop
 ```
 
-`caffeinate` 只准备显示器，不执行认证、不证明空框、不绕过守卫，也不将电脑从系统睡眠中恢复。上例的声明持续到被调用命令退出；macOS 在带 utility 时忽略 `-t`，因此额外加 `-t 45` 不会设置 45 秒截止。助手仍会执行自己的目标、会话、权限、凭据和单次输入检查。以 App 的 JSON 回执为准，不把启动命令的退出状态当作成功；`unlocked_confirmed` 后，新进程 `status` 再确认同一已验证会话为 unlocked，才是成功。`already_unlocked` 仍仅表示无需操作。
+- `--wake-display`（preflight、dry-run、unlock）：用 `IOPMAssertionDeclareUserActivity` 声明用户活动（不发按键、不涉及密码），最多等待 6 秒直到显示器唤醒且锁屏界面可见，然后重新执行全部常规检查。回执字段 `wakePerformed`。不加此参数则不唤醒。不能把电脑从系统睡眠中恢复。
+- `--wait-desktop`（授权解锁）：`unlocked_confirmed` 后最多等待 5 秒，直到锁屏界面离开屏幕。回执字段 `desktopReady`（为 `false` 不改变退出码 0）。
+- CLI 按命令等待回执（只读 20 秒、解锁 30 秒、带唤醒的解锁 45 秒、setup 30 分钟）。超时输出 `receipt_timeout_no_retry` 并附 App 的 `stderrTail`（App 从不输出密码）。
 
-尝试失败后先停止，不自动重复清空或提交。只读系统日志中的 `View is hidden`、`userIsActiveCheck` 返回 `0`，或 `_wakeForIncomingMessage` 后出现 `don't start the Unlock`，是界面未就绪的线索，不证明密码错误。只有用户知情明确重新请求、前置问题已纠正并独立核验，再做新预检，才可进入一次新尝试；不能做前态不变的重试循环。排查时不输出或收集密码内容。
+尝试失败后先停止，不要重复提交。`View is hidden`、`userIsActiveCheck` 返回 `0` 等日志表示界面未就绪，不代表密码错误。新的尝试须由用户重新请求并重新预检。
 
-这套准备流程已在此前验收的原生实现上，针对闲置显示器导致的失败实际成功；未修改公开 App 或其安装身份，也不声称公开标识版已完成新的录密解锁测试。
+### 钩子（Hooks）
+
+钩子在 `mac-unlock` shell 包装脚本中运行，绝不在 App 内运行，因此 App 的权限面不扩大。目录：`${MAC_UNLOCK_HOOK_DIR:-~/.config/mac-unlock/hooks}`。钩子须为普通文件（非符号链接）、归当前用户所有、无任何 group/other 权限位（模式 `0700`），否则跳过并记录 `hook_rejected_permissions`。`--no-hooks` 可对单次调用禁用两个钩子。
+
+| 钩子 | 运行时机 | 超时 | 效果 |
+|---|---|---|---|
+| `pre-wake` | 仅带 `--wake-display` 时，在启动 App 之前 | 10 秒 | 退出 0 继续；非零输出 `{"code":2,"result":"pre_wake_hook_vetoed","hookOutput":"…"}` 并退出 2；超时为 `pre_wake_hook_timeout` |
+| `post-unlock` | 仅在 `result == "unlocked_confirmed"` 之后 | 15 秒 | 不改变退出码 |
+
+环境变量：`MAC_UNLOCK_PHASE`（`pre-wake`/`post-unlock`）、`MAC_UNLOCK_STATE_DIR`（同一次调用两个阶段共享的私有 0700 目录，结束后删除）、`MAC_UNLOCK_RESULT`（App 运行前为 `pending`，之后为 App 结果）。stdin 为 `/dev/null`，stderr 丢弃；`hookOutput` 取 stdout 最后一行，清洗后不超过 200 字符。
+
+输出格式：**第一行始终是未经修改的 App 回执**，钩子状态以额外 JSON 行附在其后：
+
+```json
+{"hook":"post-unlock","status":"ok|failed|timeout|skipped|hook_rejected_permissions","output":"tv_off"}
+```
+
+`skipped` 表示存在 post-unlock 钩子但未运行（结果不符或 `--no-hooks`）。权限不合格的 pre-wake 钩子按失败关闭处理：不唤醒，输出 `{"code":2,"result":"pre_wake_hook_rejected_permissions"}` 并以 2 退出。
+
+### 示例：通过 Home Assistant 控制 HDMI-CEC 电视
+
+[`examples/hooks/ha-tv-guard`](examples/hooks/ha-tv-guard) 用一个脚本处理两个阶段（POSIX sh、`/usr/bin/curl`、`/usr/bin/plutil`）。唤醒 Mac 可能让 CEC 电视切到 Mac 输入。该钩子绝不从其他设备或应用抢占电视，且只在不会打扰你时才关电视。
+
+```sh
+mkdir -p ~/.config/mac-unlock/hooks
+install -m 700 examples/hooks/ha-tv-guard ~/.config/mac-unlock/hooks/pre-wake
+install -m 700 examples/hooks/ha-tv-guard ~/.config/mac-unlock/hooks/post-unlock
+install -m 600 /dev/null ~/.config/mac-unlock/ha-tv-guard.conf
+```
+
+`~/.config/mac-unlock/ha-tv-guard.conf`（会被 source，须归本人所有且为 `0600`）：
+
+```sh
+HA_URL=https://homeassistant.local:8123
+HA_ENTITY=media_player.lg_42c6
+HA_MAC_SOURCE=Mac
+HA_TOKEN_CMD='op read op://Private/HomeAssistant/token'   # stdout 为长期令牌
+IDLE_BEFORE_OFF=120
+REQUIRE_VIRTUAL_DISPLAY_CMD=''   # 可选；关电视前须退出 0
+```
+
+- pre-wake：电视 `off`/`standby` → 允许（`tv_before=off`）；`on` 且信号源为 `HA_MAC_SOURCE` → 允许（`tv_before=mac`）；`on` 且为其他信号源/应用 → 否决 `tv_busy_other_input:<source>`；`unavailable` 或查询失败 → 否决 `tv_state_unknown`。同时把 HID 空闲秒数记为 `idle_before`。
+- post-unlock：等待 2 秒后重新查询；仅当电视为 `on` 且信号源为 Mac，并且 `tv_before=off` 或空闲 ≥ `IDLE_BEFORE_OFF`，且可选命令成功时，才调用 `media_player/turn_off`。无 pre-wake 状态时只按空闲规则（此刻测量）。输出 `tv_off` 或 `tv_kept:<原因>`。
+- 令牌通过 `0600` 头文件（`-H @file`）传给 curl，绝不出现在参数、环境变量或输出中。
 
 ## 安全与限制
 
@@ -75,6 +129,7 @@ mac-unlock status
 - 解锁前预先分配所有输入事件，定向投递到已核验的 PID，并在每对事件前复核同一字段与会话。焦点改变或部分输入立即终止且无重试。并发尝试不可交错。
 - 成功必须以独立观察到会话转为已解锁为准；仅投递事件不构成确认。macOS 辅助功能与事件投递仍受系统竞态限制；本工具并非特权登录插件。
 - 不更改系统安全设置、登录密码、FileVault 配置或全局权限。
+- 显示器就绪检测、`--wake-display`、`--wait-desktop` 与钩子仅通过构建、合成与只读验证，尚未在真实睡眠显示器上实测。
 - 工具前身曾在 macOS 27.2 完成过一次普通锁屏解锁；此公开标识版仅通过构建、合成与只读验证，未以新身份重新实测录密解锁。兼容性取决于系统能否暴露可核验目标及用户本机授权。
 
 ## 许可证与致谢

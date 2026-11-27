@@ -6,32 +6,39 @@ let args = Array(CommandLine.arguments.dropFirst())
 let help = """
 mac-unlock --help
 mac-unlock status
-mac-unlock preflight [--clear-first]
-mac-unlock unlock --dry-run [--clear-first]
+mac-unlock preflight [--clear-first] [--wake-display]
+mac-unlock unlock --dry-run [--clear-first] [--wake-display]
 mac-unlock setup --local-user
-mac-unlock unlock --authorize [--clear-first]
+mac-unlock unlock --authorize [--clear-first] [--wake-display] [--wait-desktop]
 mac-unlock relock --authorize
 
 status/preflight/dry-run: no credential access, prompts, or input.
 Double-click installed App (no arguments): local masked setup, own unlocked session only.
 setup: user-only masked local UI; install at ~/Applications/MacUnlock.app first.
 unlock/relock: caller must obtain explicit authorization for this machine action.
-No wake, first login, FileVault, retries, daemon, or remote listener.
+Flags after the command may appear in any order; unknown or duplicate flags are rejected.
+--wake-display: declare user activity (no key events) and wait up to 6 s for an awake display and visible lock UI.
+--wait-desktop: after a confirmed unlock, wait up to 5 s for the lock UI to leave the screen.
+No system-sleep wake, first login, FileVault, retries, daemon, or remote listener.
 JSON exit codes: 0 confirmed/no-op, 2 blocked, 3 attempted but unconfirmed, 64 usage.
 """
 if args == ["--help"] || args == ["help"] { print(help); exit(0) }
+let invocation = parseArguments(args)
 let requestedCommand = args.first ?? "setup"
-let command = ["status", "preflight", "unlock", "relock", "setup"].contains(requestedCommand) ? requestedCommand : "invalid"
-let clearFirst = args.contains("--clear-first")
-let valid = args.isEmpty || args == ["status"] || args == ["preflight"] || args == ["unlock", "--dry-run"] ||
-    args == ["unlock", "--authorize"] || args == ["relock", "--authorize"] || args == ["setup", "--local-user"] || args == ["preflight", "--clear-first"] ||
-    args == ["unlock", "--dry-run", "--clear-first"] || args == ["unlock", "--authorize", "--clear-first"]
+let command = invocation == nil ? (["status", "preflight", "unlock", "relock", "setup"].contains(requestedCommand) ? requestedCommand : "invalid") : invocation!.command
+let flags = invocation?.flags ?? []
+let clearFirst = flags.contains("--clear-first")
+let wantWake = flags.contains("--wake-display")
+let valid = invocation != nil
+var wakePerformed = false
+var desktopReady: Bool?
 var s = Snapshot()
 var credential = "not_queried"
 func emit(_ result: String, submitted: Bool = false, code: Int32) -> Never {
     let receipt = Receipt(command: command, result: result, lockState: s.state, submitted: submitted,
                           code: code, sessionVerified: s.sessionOK, accessibility: s.ax,
-                          postEvents: s.post, passwordTargetVerified: s.targetOK, credential: credential, targetReason: s.targetReason, emptyFieldVerified: s.emptyFieldVerified, inputStrategy: clearFirst ? "clear_first_once" : "require_verified_empty")
+                          postEvents: s.post, passwordTargetVerified: s.targetOK, credential: credential, targetReason: s.targetReason, emptyFieldVerified: s.emptyFieldVerified, inputStrategy: clearFirst ? "clear_first_once" : "require_verified_empty",
+                          displayAsleep: s.displayAsleep, lockUIVisible: s.lockUIVisible, wakePerformed: wakePerformed, desktopReady: desktopReady)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     if let data = try? encoder.encode(receipt), let json = String(data: data, encoding: .utf8) { print(json) }
@@ -39,13 +46,18 @@ func emit(_ result: String, submitted: Bool = false, code: Int32) -> Never {
 }
 guard valid else { emit("invalid_arguments_use_help", code: 64) }
 s = snapshot()
+// Optional, explicit wake: user-activity assertion only, then the normal checks run again.
+if wantWake && s.sessionOK && s.state == .locked {
+    wakePerformed = wakeDisplay()
+    s = snapshot()
+}
 if command == "status" { emit(s.sessionOK && s.state != .unknown ? "observed" : "unknown", code: s.sessionOK && s.state != .unknown ? 0 : 2) }
-if command == "preflight" || args.contains("--dry-run") {
+if command == "preflight" || flags.contains("--dry-run") {
     let decision = policy(s, authorized: true, clearFirst: clearFirst)
     emit(decision, code: decision == "ready" || decision == "already_unlocked" ? 0 : 2)
 }
 // Authorization required by exact argument grammar; no implicit screen actions.
-guard let fd = acquireLock(directory: NSTemporaryDirectory() + "mac-unlock-\(getuid())") else { emit("busy_or_lock_unavailable", code: 2) }
+guard let lockDir = lockDirectory(), let fd = acquireLock(directory: lockDir) else { emit("busy_or_lock_unavailable", code: 2) }
 defer { close(fd) }
 if command == "setup" {
     let result = setup()
@@ -76,10 +88,10 @@ let initial = s
 let outcome = attempt(initial: initial, authorized: true, clearFirst: clearFirst, read: {
     // Bind focus before fetching; revalidate same AX object before every event pair.
     target = passwordTarget()
-    guard let target, sameTarget(target, session: initial), clearFirst || emptyField(target.element) else { return false }
+    guard let target, sameTarget(target, session: initial), clearFirst || emptyField(target.element) else { return .targetChanged }
     credential = "requested_own_item"
     secret = fetchOwnSecret()
-    return secret != nil
+    return secret != nil ? .ok : .credentialBlocked
 }, recheck: { snapshot() }, submit: {
     guard let secret, let target else { return .refused }
     return submitPassword(secret, target: target, session: initial, clearFirst: clearFirst)
@@ -89,5 +101,9 @@ let outcome = attempt(initial: initial, authorized: true, clearFirst: clearFirst
 })
 if secret != nil { secret!.resetBytes(in: 0..<secret!.count); secret = nil }
 if !outcome.1 { s = snapshot() }
+if outcome.0 == "unlocked_confirmed" && flags.contains("--wait-desktop") {
+    desktopReady = waitDesktop(session: initial)
+    s = snapshot(checkTarget: false)
+}
 let success = outcome.0 == "unlocked_confirmed" || outcome.0 == "already_unlocked"
 emit(outcome.0, submitted: outcome.1, code: success ? 0 : outcome.1 ? 3 : 2)

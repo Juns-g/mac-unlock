@@ -8,14 +8,14 @@ import Darwin
             guard value else { fatalError("FAIL: \(name)") }
             checks += 1
         }
-        let ready = Snapshot(state: .locked, sessionOK: true, sessionID: 9, ax: true, post: true, targetOK: true, emptyFieldVerified: true)
+        let ready = Snapshot(state: .locked, sessionOK: true, sessionID: 9, ax: true, post: true, targetOK: true, emptyFieldVerified: true, displayAsleep: false, lockUIVisible: true)
         check(targetGuard(identity: false, uidMatches: true, pidMatches: true, role: "AXTextField", subrole: "AXSecureTextField", enabled: true, focused: true) != "verified", "reject non-loginwindow")
         check(targetGuard(identity: true, uidMatches: false, pidMatches: true, role: "AXTextField", subrole: "AXSecureTextField", enabled: true, focused: true) != "verified", "reject other UID")
         check(targetGuard(identity: true, uidMatches: true, pidMatches: false, role: "AXTextField", subrole: "AXSecureTextField", enabled: true, focused: true) != "verified", "reject wrong PID")
         check(targetGuard(identity: true, uidMatches: true, pidMatches: true, role: "AXTextField", subrole: "AXTextField", enabled: true, focused: true) != "verified", "reject nonsecure field")
         var unknownEmpty = ready; unknownEmpty.emptyFieldVerified = false
         var prohibitedCalls = 0
-        let blockedEmpty = attempt(initial: unknownEmpty, authorized: true, read: { prohibitedCalls += 1; return true }, recheck: { ready }, submit: { prohibitedCalls += 1; return .submitted }, wait: { ready })
+        let blockedEmpty = attempt(initial: unknownEmpty, authorized: true, read: { prohibitedCalls += 1; return .ok }, recheck: { ready }, submit: { prohibitedCalls += 1; return .submitted }, wait: { ready })
         check(blockedEmpty.0 == "empty_password_field_unverified" && prohibitedCalls == 0, "unknown empty field never reads secret or sends input")
         check(policy(unknownEmpty, authorized: true, clearFirst: true) == "ready" && !unknownEmpty.emptyFieldVerified, "clear-first does not forge empty evidence")
         check(policy(unknownEmpty, authorized: false, clearFirst: true) == "authorization_required", "unapproved clear-first blocked")
@@ -23,7 +23,7 @@ import Darwin
         check(steps == [.selectAll, .delete, .text(0..<9), .enter], "exact single clear/type/submit order")
         check(inputSteps(Array("synthetic".utf16), clearFirst: false) == [.text(0..<9), .enter], "ordinary plan has no preparation")
         var clearPosts = 0
-        let missingCredential = attempt(initial: unknownEmpty, authorized: true, clearFirst: true, read: { false }, recheck: { unknownEmpty }, submit: { clearPosts += 1; return .submitted }, wait: { ready })
+        let missingCredential = attempt(initial: unknownEmpty, authorized: true, clearFirst: true, read: { .credentialBlocked }, recheck: { unknownEmpty }, submit: { clearPosts += 1; return .submitted }, wait: { ready })
         check(missingCredential.0 == "credential_blocked" && clearPosts == 0, "credential refusal never clears")
         for stopAfter in [0, 1, 2, 3] {
             var postedPairs = 0
@@ -31,7 +31,7 @@ import Darwin
             check(postedPairs == stopAfter && result == (stopAfter == 0 ? .refused : .partial), "stop during preparation or typing, no retry")
         }
         var changedSession = unknownEmpty; changedSession.sessionID = 10
-        let raced = attempt(initial: unknownEmpty, authorized: true, clearFirst: true, read: { true }, recheck: { changedSession }, submit: { clearPosts += 1; return .submitted }, wait: { ready })
+        let raced = attempt(initial: unknownEmpty, authorized: true, clearFirst: true, read: { .ok }, recheck: { changedSession }, submit: { clearPosts += 1; return .submitted }, wait: { ready })
         check(raced.0 == "state_changed_before_input" && clearPosts == 0, "clear-first wrong session blocked")
         var invalidTarget = unknownEmpty; invalidTarget.targetOK = false
         check(policy(invalidTarget, authorized: true, clearFirst: true) != "ready", "clear-first never bypasses target checks")
@@ -51,7 +51,7 @@ import Darwin
         var reads = 0, submits = 0, waits = 0
         func run(_ start: Snapshot, credentialOK: Bool = true, before: Snapshot? = nil,
                  after: Snapshot? = nil, injection: InputResult = .submitted) -> (String, Bool) {
-            attempt(initial: start, authorized: true, read: { reads += 1; return credentialOK },
+            attempt(initial: start, authorized: true, read: { reads += 1; return credentialOK ? .ok : .credentialBlocked },
                     recheck: { before ?? ready }, submit: { submits += 1; return injection },
                     wait: { waits += 1; return after ?? ready })
         }
@@ -87,7 +87,36 @@ import Darwin
                               passwordTargetVerified: true, credential: "requested_own_item")
         let json = String(data: try JSONEncoder().encode(receipt), encoding: .utf8)!
         check(!json.contains("SYNTHETIC_SECRET_42") && !json.contains("password\":"), "receipt has no secret field")
-        let dir = FileManager.default.currentDirectoryPath + "/evidence/synthetic-lock"
+        var asleep = ready; asleep.displayAsleep = true
+        check(policy(asleep, authorized: true, clearFirst: true) == "display_asleep", "asleep display blocks unlock")
+        var hidden = ready; hidden.lockUIVisible = false
+        check(policy(hidden, authorized: true, clearFirst: true) == "lock_ui_not_visible", "hidden lock UI blocks unlock")
+        reads = 0; submits = 0
+        check(run(hidden).0 == "lock_ui_not_visible" && reads == 0 && submits == 0, "hidden lock UI never reads secret")
+        var unlockedAsleep = asleep; unlockedAsleep.state = .unlocked
+        check(policy(unlockedAsleep, authorized: true) == "already_unlocked", "unlocked no-op unaffected by display")
+        var mapped = 0
+        let targetChanged = attempt(initial: ready, authorized: true, read: { .targetChanged }, recheck: { ready }, submit: { mapped += 1; return .submitted }, wait: { ready })
+        check(targetChanged.0 == "state_changed_before_input" && !targetChanged.1 && mapped == 0, "target change in read maps to state_changed_before_input")
+        let blocked = attempt(initial: ready, authorized: true, read: { .credentialBlocked }, recheck: { ready }, submit: { mapped += 1; return .submitted }, wait: { ready })
+        check(blocked.0 == "credential_blocked" && mapped == 0, "nil keychain fetch maps to credential_blocked")
+        check(parseArguments(["unlock", "--clear-first", "--authorize", "--wake-display", "--wait-desktop"]) ==
+              Invocation(command: "unlock", flags: ["--authorize", "--clear-first", "--wake-display", "--wait-desktop"]), "flags in any order")
+        check(parseArguments(["preflight", "--wake-display", "--clear-first"]) != nil, "preflight wake any order")
+        check(parseArguments(["unlock", "--wake-display", "--dry-run"]) != nil, "dry-run wake")
+        check(parseArguments([]) == Invocation(command: "setup", flags: []), "no arguments is local setup")
+        for bad in [["unlock"], ["unlock", "--authorize", "--authorize"], ["unlock", "--dry-run", "--authorize"],
+                    ["unlock", "--dry-run", "--wait-desktop"], ["status", "--wake-display"], ["relock", "--authorize", "--clear-first"],
+                    ["preflight", "--bogus"], ["--clear-first", "unlock", "--authorize"], ["setup"], ["unlock", "--authorize", "--no-hooks"],
+                    ["unlock", "--authorize --clear-first"]] {
+            check(parseArguments(bad) == nil, "reject \(bad)")
+        }
+        let json2 = String(data: try JSONEncoder().encode(Receipt(command: "unlock", result: "display_asleep", lockState: .locked, submitted: false, code: 2, sessionVerified: true, accessibility: true, postEvents: true, passwordTargetVerified: false, credential: "not_queried", displayAsleep: true)), encoding: .utf8)!
+        check(json2.contains("\"displayAsleep\":true") && json2.contains("\"wakePerformed\":false") && !json2.contains("desktopReady"), "receipt display fields")
+        let evidence = FileManager.default.temporaryDirectory.appendingPathComponent("mac-unlock-tests-\(getpid())-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: evidence) }
+        try FileManager.default.createDirectory(at: evidence, withIntermediateDirectories: true)
+        let dir = evidence.path + "/synthetic-lock"
         guard let first = acquireLock(directory: dir) else { fatalError("initial lock") }
         check(acquireLock(directory: dir) == nil, "concurrent exclusive lock")
         close(first)

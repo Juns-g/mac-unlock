@@ -10,6 +10,8 @@ struct Snapshot: Equatable {
     var targetOK = false
     var targetReason = "password_target_unverified"
     var emptyFieldVerified = false
+    var displayAsleep = false
+    var lockUIVisible = false
 }
 func policy(_ s: Snapshot, authorized: Bool, clearFirst: Bool = false) -> String {
     guard authorized else { return "authorization_required" }
@@ -17,6 +19,9 @@ func policy(_ s: Snapshot, authorized: Bool, clearFirst: Bool = false) -> String
     if s.state == .unlocked { return "already_unlocked" }
     guard s.state == .locked else { return "lock_unknown" }
     guard s.ax && s.post else { return "input_permission_missing" }
+    // A focused AX field can exist while the visible password view is hidden.
+    guard !s.displayAsleep else { return "display_asleep" }
+    guard s.lockUIVisible else { return "lock_ui_not_visible" }
     guard s.targetOK else { return s.targetReason }
     guard s.emptyFieldVerified || clearFirst else { return "empty_password_field_unverified" }
     return "ready"
@@ -38,8 +43,36 @@ struct Receipt: Codable {
     var targetReason: String = "not_checked"
     var emptyFieldVerified: Bool = false
     var inputStrategy: String = "require_verified_empty"
+    var displayAsleep: Bool = false
+    var lockUIVisible: Bool = false
+    var wakePerformed: Bool = false
+    var desktopReady: Bool? = nil
+}
+// Strict whitelist: command first, then a per-command flag set in any order, no duplicates.
+struct Invocation: Equatable {
+    var command: String
+    var flags: Set<String>
+}
+func parseArguments(_ args: [String]) -> Invocation? {
+    if args.isEmpty { return Invocation(command: "setup", flags: []) }
+    let flags = Array(args.dropFirst())
+    guard Set(flags).count == flags.count else { return nil }
+    let set = Set(flags)
+    let required: Set<String>, optional: Set<String>
+    switch args[0] {
+    case "status": required = []; optional = []
+    case "preflight": required = []; optional = ["--clear-first", "--wake-display"]
+    case "unlock" where set.contains("--dry-run"): required = ["--dry-run"]; optional = ["--clear-first", "--wake-display"]
+    case "unlock": required = ["--authorize"]; optional = ["--clear-first", "--wake-display", "--wait-desktop"]
+    case "relock": required = ["--authorize"]; optional = []
+    case "setup": required = ["--local-user"]; optional = []
+    default: return nil
+    }
+    guard required.isSubset(of: set), set.isSubset(of: required.union(optional)) else { return nil }
+    return Invocation(command: args[0], flags: set)
 }
 enum InputResult { case refused, partial, submitted }
+enum ReadResult { case ok, targetChanged, credentialBlocked }
 func sendPairs(count: Int, validate: () -> Bool, post: (Int) -> Void) -> InputResult {
     var sent = false
     for pair in 0..<count {
@@ -62,11 +95,15 @@ func unicodeRanges(_ units: [UInt16]) -> [Range<Int>] {
 }
 // Shared one-attempt flow. Test closures are synthetic; production closures are native.
 func attempt(initial: Snapshot, authorized: Bool, clearFirst: Bool = false,
-             read: () -> Bool, recheck: () -> Snapshot,
+             read: () -> ReadResult, recheck: () -> Snapshot,
              submit: () -> InputResult, wait: () -> Snapshot) -> (String, Bool) {
     let decision = policy(initial, authorized: authorized, clearFirst: clearFirst)
     guard decision == "ready" else { return (decision, false) }
-    guard read() else { return ("credential_blocked", false) }
+    switch read() {
+    case .targetChanged: return ("state_changed_before_input", false)
+    case .credentialBlocked: return ("credential_blocked", false)
+    case .ok: break
+    }
     let before = recheck()
     guard consistent(initial, before), policy(before, authorized: true, clearFirst: clearFirst) == "ready" else {
         return ("state_changed_before_input", false)

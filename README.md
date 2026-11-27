@@ -4,7 +4,7 @@
 
 A native, on-demand helper for unlocking your own ordinary Mac lock screen, providing JSON receipts for local automation.
 
-Runs only inside an already logged-in, verified console session. Does not include Bluetooth, network listeners, daemons, scheduled tasks, or built-in wake support. Does not support waking a sleeping computer, FileVault, initial login, or logged-out sessions. Display preparation is a separate, explicitly authorized step described below.
+Runs only inside an already logged-in, verified console session. Does not include Bluetooth, network listeners, daemons, or scheduled tasks. Does not support waking a sleeping computer, FileVault, initial login, or logged-out sessions. Display wake is opt-in per call (`--wake-display`).
 
 ## Build and install
 
@@ -20,6 +20,9 @@ sh install.sh
 
 Installs `MacUnlock.app` to `~/Applications` and `mac-unlock` to `~/.local/bin`. Add `~/.local/bin` to your PATH or call it directly. The installer refuses to overwrite existing files. Build and test scripts accept an optional output directory.
 
+- `sh install.sh --upgrade [App]` moves the installed App to `~/Applications/.MacUnlock.app.bak-<timestamp>` and replaces App and CLI, but only if the new App's designated requirement equals the installed one (ad-hoc builds never match; use stable signing).
+- `sh install.sh --cli-only` updates only `~/.local/bin/mac-unlock`.
+
 The CLI launches the App via LaunchServices. Executing the binary directly from an agent host may cause macOS to attribute permissions to that host instead of the App. `--app /path/MacUnlock.app` is reserved for **read-only** build validation.
 
 ## One-time local setup
@@ -29,7 +32,17 @@ The CLI launches the App via LaunchServices. Executing the binary directly from 
 
 The password is stored exclusively in this tool's dedicated, non-synchronizing generic Keychain item, accessible only to the installed executable. Passwords are never accepted via arguments, environment variables, pipes, clipboards, or plaintext files. Agents must never run setup or launch the App without arguments.
 
-Builds use an ad-hoc signature and the identifier `com.example.MacUnlock`. Rebuilding alters the code signature: re-authorize the App in System Settings, and rerun local setup if Keychain access is refused. Permissions and credentials are not inherited across installations. Keep the install path fixed.
+Builds default to an ad-hoc signature and the identifier `com.example.MacUnlock`. An ad-hoc rebuild alters the code signature: re-authorize the App in System Settings, and rerun local setup if Keychain access is refused. Keep the install path fixed.
+
+Stable signing keeps TCC and Keychain ACLs across rebuilds:
+
+```sh
+MAC_UNLOCK_SIGN_IDENTITY='Developer ID Application: Your Name (TEAMID)' \
+MAC_UNLOCK_BUNDLE_ID=com.example.MacUnlock sh build.sh   # bundle id optional
+sh install.sh --upgrade
+```
+
+The Keychain service is `<bundle id>.password`. If you change `MAC_UNLOCK_BUNDLE_ID`, export the same value when running `install.sh` and `mac-unlock`, then rerun setup. Signing uses `--timestamp=none` (no network).
 
 ## Usage
 
@@ -47,26 +60,67 @@ By default, unlock requires a verified empty password field; if macOS hides the 
 
 Exit codes: `0` confirmed result or no-op; `2` blocked; `3` input attempted or completion unknown; `64` invalid arguments. Failures or receipt timeouts must not trigger automatic retries.
 
-### Prepare an idle display before unlocking
+Flags after the command may appear in any order; unknown or duplicate flags are rejected (exit 64).
 
-A focused, enabled secure text field can remain accessible to the OS while the lock-screen password interface is hidden. Therefore, a `ready` preflight is necessary but is not proof that the visible interface is ready to receive input. Never use a password submission to wake the display.
+### Display readiness and wake
 
-For an ordinary locked session, when the user has authorized unlocking **and** display preparation, macOS's system `caffeinate` command can briefly declare user activity without changing permanent power settings:
+A focused, enabled secure field can stay accessible while the lock-screen password view is hidden (display asleep). Input then fails (`View is hidden`). Every receipt therefore reports `displayAsleep` (any online display asleep, or none online) and `lockUIVisible` (an on-screen window of the verified `loginwindow`). Unlock, preflight and dry-run block with `display_asleep` or `lock_ui_not_visible` instead of `ready`.
 
 ```sh
-caffeinate -u mac-unlock preflight --clear-first
-# Check the JSON: verified session, locked state, permissions, target, and ready.
-# Separately verify that the intended lock-screen password control is actually visible.
-# Only with explicit authorization for unlocking and clearing that verified field:
-caffeinate -u mac-unlock unlock --authorize --clear-first
-mac-unlock status
+mac-unlock preflight --clear-first --wake-display
+mac-unlock unlock --authorize --clear-first --wake-display --wait-desktop
 ```
 
-`caffeinate` prepares the display; it does not authenticate, prove the field is empty, bypass a guard, or resume a computer from system sleep. Here its assertion lasts for the invoked command; macOS ignores `-t` when a utility is supplied, so adding `-t 45` would not impose a 45-second deadline. The helper still performs its own target, session, permission, credential, and single-attempt checks. Read the App's JSON receipt, not merely the launcher's exit status. `unlocked_confirmed` followed by a fresh `status` showing the same verified session unlocked is the success criterion. An `already_unlocked` result is still only a no-op.
+- `--wake-display` (preflight, dry-run, unlock): declares user activity with `IOPMAssertionDeclareUserActivity` (no key events, no secrets), waits up to 6 s for an awake display and visible lock UI, then runs every normal check again. Receipt: `wakePerformed`. Without the flag nothing is woken. It does not resume a computer from system sleep.
+- `--wait-desktop` (authorized unlock): after `unlocked_confirmed`, waits up to 5 s for the lock UI to leave the screen. Receipt: `desktopReady` (`false` does not change exit code 0).
+- The CLI waits per command for a receipt (20 s read-only, 30 s unlock, 45 s unlock with wake, 30 min setup). On timeout it prints `receipt_timeout_no_retry` with `stderrTail` from the App (the App never prints secrets).
 
-If an attempt fails, stop rather than automatically clearing or resubmitting. Read-only system logs containing `View is hidden`, `userIsActiveCheck` returning `0`, or `_wakeForIncomingMessage` followed by `don't start the Unlock` are clues that the interface was not ready; they do not prove an incorrect password. A new attempt requires a fresh, informed user request, a corrected and independently verified prerequisite, and a new preflight—not an unchanged retry loop. Do not print or collect password contents while investigating.
+If an attempt fails, stop rather than resubmitting. Log lines such as `View is hidden` or `userIsActiveCheck` returning `0` point to a hidden interface, not a wrong password. A new attempt needs a fresh user request and a new preflight.
 
-This preparation sequence succeeded with the previously validated native implementation after an idle-display failure. It does not change the public App or its identity, and does not claim that this public branding build has passed a new credential-entry test.
+### Hooks
+
+Hooks run in the `mac-unlock` shell wrapper, never inside the App, so the App's permissions do not grow. Directory: `${MAC_UNLOCK_HOOK_DIR:-~/.config/mac-unlock/hooks}`. A hook runs only if it is a regular file (not a symlink), owned by you, with no group/other permission bits (mode `0700`). Otherwise it is skipped and reported as `hook_rejected_permissions`. `--no-hooks` disables both hooks for one call.
+
+| Hook | Runs | Timeout | Effect |
+|---|---|---|---|
+| `pre-wake` | only with `--wake-display`, before the App starts | 10 s | exit 0 proceeds; non-zero prints `{"code":2,"result":"pre_wake_hook_vetoed","hookOutput":"…"}` and exits 2; timeout → `pre_wake_hook_timeout` |
+| `post-unlock` | only after `result == "unlocked_confirmed"` | 15 s | never changes the exit code |
+
+Environment: `MAC_UNLOCK_PHASE` (`pre-wake`/`post-unlock`), `MAC_UNLOCK_STATE_DIR` (private 0700 dir shared by both phases of one call, deleted afterwards), `MAC_UNLOCK_RESULT` (`pending` before the App runs, then the App result). stdin is `/dev/null`; stderr is discarded; `hookOutput` is the last stdout line, cleaned, ≤200 chars.
+
+Output format: the **first line is always the App receipt, unchanged**. Hook status goes on extra JSON lines after it:
+
+```json
+{"hook":"post-unlock","status":"ok|failed|timeout|skipped|hook_rejected_permissions","output":"tv_off"}
+```
+
+`skipped` means a post-unlock hook exists but did not run (other result, or `--no-hooks`). A pre-wake hook with bad permissions fails closed: no wake, and the wrapper prints `{"code":2,"result":"pre_wake_hook_rejected_permissions"}` (exit 2).
+
+### Example: HDMI-CEC TV via Home Assistant
+
+[`examples/hooks/ha-tv-guard`](examples/hooks/ha-tv-guard) is a single script for both phases (POSIX sh, `/usr/bin/curl`, `/usr/bin/plutil`). Waking the Mac can make a CEC TV switch to the Mac's input. The guard never takes the TV from another device or app, and only turns it off when that cannot interrupt you.
+
+```sh
+mkdir -p ~/.config/mac-unlock/hooks
+install -m 700 examples/hooks/ha-tv-guard ~/.config/mac-unlock/hooks/pre-wake
+install -m 700 examples/hooks/ha-tv-guard ~/.config/mac-unlock/hooks/post-unlock
+install -m 600 /dev/null ~/.config/mac-unlock/ha-tv-guard.conf
+```
+
+`~/.config/mac-unlock/ha-tv-guard.conf` (sourced; must be yours and `0600`):
+
+```sh
+HA_URL=https://homeassistant.local:8123
+HA_ENTITY=media_player.lg_42c6
+HA_MAC_SOURCE=Mac
+HA_TOKEN_CMD='op read op://Private/HomeAssistant/token'   # stdout = long-lived token
+IDLE_BEFORE_OFF=120
+REQUIRE_VIRTUAL_DISPLAY_CMD=''   # optional; must exit 0 before turning the TV off
+```
+
+- pre-wake: TV `off`/`standby` → allow (`tv_before=off`); `on` with source `HA_MAC_SOURCE` → allow (`tv_before=mac`); `on` with any other source/app → veto `tv_busy_other_input:<source>`; `unavailable` or a failed query → veto `tv_state_unknown`. Saves HID idle seconds as `idle_before`.
+- post-unlock: waits 2 s, re-queries, and calls `media_player/turn_off` only if the TV is `on` with the Mac source and either `tv_before=off`, or idle ≥ `IDLE_BEFORE_OFF`, and the optional command succeeds. Without pre-wake state, only the idle rule applies (idle measured now). Prints `tv_off` or `tv_kept:<reason>`.
+- The token goes to curl through a `0600` header file (`-H @file`), never argv, env, or output.
 
 ## Safety and limits
 
@@ -75,6 +129,7 @@ This preparation sequence succeeded with the previously validated native impleme
 - For unlocking, all input events are pre-allocated, directed to the verified PID, and guarded against the same field and session before each pair. Focus loss or partial input halts execution without retrying. Concurrent runs cannot interleave.
 - Success requires independently confirming the session transitioned to unlocked; event posting alone is not confirmation. macOS event delivery is subject to system timing; this is not a privileged login plugin.
 - Modifies no security settings, user passwords, FileVault states, or global permissions.
+- Display readiness, `--wake-display`, `--wait-desktop` and hooks have passed build, synthetic, and read-only checks only; they have not yet been verified against a real sleeping display.
 - Predecessor code verified an ordinary lock screen on macOS 27.2; this public branding build has passed only build, synthetic, and read-only checks without retesting credential entry under the new identity. Compatibility requires a verifiable target from the OS and local authorization.
 
 ## License and acknowledgment

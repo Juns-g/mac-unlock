@@ -1,0 +1,83 @@
+#!/bin/sh
+# Example mac-unlock hook: guard an HDMI-CEC TV through Home Assistant.
+# Install as both hooks (copies or hard links are fine; symlinks are rejected):
+#   install -m 700 ha-tv-guard ~/.config/mac-unlock/hooks/pre-wake
+#   install -m 700 ha-tv-guard ~/.config/mac-unlock/hooks/post-unlock
+# pre-wake vetoes the wake unless the TV is off or already showing the Mac.
+# post-unlock turns the TV off only when that cannot interrupt the owner.
+# Fails closed: any doubt -> veto (pre-wake) or keep the TV on (post-unlock).
+# The token is never placed in argv, env or output.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+conf=${HA_TV_GUARD_CONF:-"$HOME/.config/mac-unlock/ha-tv-guard.conf"}
+phase=${MAC_UNLOCK_PHASE:-}
+out() { printf '%s\n' "$1" | tr -cd 'A-Za-z0-9_.:/ \n-' | cut -c 1-200; }
+fail() { if [ "$phase" = pre-wake ]; then out "$1"; else out "tv_kept:$1"; fi; exit 1; }
+case "$phase" in pre-wake|post-unlock) ;; *) fail bad_phase ;; esac
+[ -f "$conf" ] && [ ! -L "$conf" ] && [ "$(stat -f %u "$conf")" = "$(id -u)" ] &&
+    [ "$(stat -f %Lp "$conf")" = 600 ] || fail config_missing_or_not_0600
+HA_URL='' HA_ENTITY='' HA_MAC_SOURCE='' HA_TOKEN_CMD='' IDLE_BEFORE_OFF=120 REQUIRE_VIRTUAL_DISPLAY_CMD=''
+# shellcheck disable=SC1090
+. "$conf"
+case "$HA_URL" in https://*|http://*) ;; *) fail config_bad_url ;; esac
+HA_URL=${HA_URL%/}
+case "$HA_ENTITY" in media_player.*) ;; *) fail config_bad_entity ;; esac
+case "$HA_ENTITY" in *[!a-z0-9_.]*) fail config_bad_entity ;; esac
+case "$IDLE_BEFORE_OFF" in ''|*[!0-9]*) fail config_bad_idle ;; esac
+[ -n "$HA_MAC_SOURCE" ] && [ -n "$HA_TOKEN_CMD" ] || fail config_incomplete
+umask 077
+work=$(mktemp -d "${TMPDIR:-/tmp}/ha-tv-guard.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT HUP INT TERM
+# Header file (0600) so the token never appears in argv.
+{ printf 'Authorization: Bearer '; sh -c "$HA_TOKEN_CMD" </dev/null 2>/dev/null | head -n 1; } > "$work/auth" || fail token_unavailable
+[ "$(wc -c < "$work/auth")" -gt 30 ] || fail token_unavailable
+ha() { curl -q -fsS --connect-timeout 2 --max-time 4 -H @"$work/auth" "$@" 2>/dev/null; }
+field() { plutil -extract "$1" raw -o - "$work/state.json" 2>/dev/null || true; }
+query() {
+    ha -o "$work/state.json" "$HA_URL/api/states/$HA_ENTITY" || return 1
+    state=$(field state); source=$(field attributes.source); app_id=$(field attributes.app_id)
+    [ -n "$state" ]
+}
+idle_seconds() {
+    ioreg -c IOHIDSystem -r -d 1 -k HIDIdleTime | awk '/HIDIdleTime/ { printf "%d\n", $NF / 1000000000; exit }'
+}
+statefile=${MAC_UNLOCK_STATE_DIR:-}/ha-tv-guard.state
+if [ "$phase" = pre-wake ]; then
+    [ -n "${MAC_UNLOCK_STATE_DIR:-}" ] && [ -d "$MAC_UNLOCK_STATE_DIR" ] || fail state_dir_missing
+    idle=$(idle_seconds); case "$idle" in ''|*[!0-9]*) fail idle_unknown ;; esac
+    query || fail tv_state_unknown
+    case "$state" in
+        off|standby) before=off ;;
+        on) if [ "$source" = "$HA_MAC_SOURCE" ]; then before=mac
+            else fail "tv_busy_other_input:${source:-${app_id:-unknown}}"; fi ;;
+        *) fail tv_state_unknown ;;
+    esac
+    printf 'tv_before=%s\nidle_before=%s\n' "$before" "$idle" > "$statefile" || fail state_write_failed
+    out "tv_allow:$before"
+    exit 0
+fi
+# post-unlock
+before=unknown; idle=''
+if [ -f "$statefile" ] && [ ! -L "$statefile" ]; then
+    before=$(sed -n 's/^tv_before=//p' "$statefile" | grep -E '^(off|mac)$' | head -n 1 || true)
+    idle=$(sed -n 's/^idle_before=//p' "$statefile" | grep -E '^[0-9]+$' | head -n 1 || true)
+    [ -n "$before" ] || before=unknown
+fi
+# Without pre-wake (no --wake-display) only the idle rule applies, measured now.
+[ -n "$idle" ] || idle=$(idle_seconds)
+case "$idle" in ''|*[!0-9]*) fail idle_unknown ;; esac
+sleep 2  # let CEC input switching settle
+query || fail tv_state_unknown
+[ "$state" = on ] || { out "tv_kept:state_$state"; exit 0; }
+[ "$source" = "$HA_MAC_SOURCE" ] || { out "tv_kept:other_input:${source:-${app_id:-unknown}}"; exit 0; }
+case "$before" in
+    off) ;;
+    *) [ "$idle" -ge "$IDLE_BEFORE_OFF" ] || { out "tv_kept:recent_activity_${idle}s"; exit 0; } ;;
+esac
+if [ -n "$REQUIRE_VIRTUAL_DISPLAY_CMD" ]; then
+    sh -c "$REQUIRE_VIRTUAL_DISPLAY_CMD" </dev/null >/dev/null 2>&1 || { out tv_kept:virtual_display_check_failed; exit 0; }
+fi
+printf '{"entity_id":"%s"}' "$HA_ENTITY" > "$work/body"
+ha -o /dev/null -H 'Content-Type: application/json' --data @"$work/body" \
+    "$HA_URL/api/services/media_player/turn_off" || fail turn_off_failed
+out tv_off
